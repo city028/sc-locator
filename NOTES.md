@@ -336,6 +336,18 @@ Two rows that look promising are not:
 And it is not always there at all: Nyx prints `Zone: nyx1`, with no system
 anywhere on the row.
 
+Between bodies there is no body row at all, so in Nyx nothing named the
+system and the star map stayed on Stanton, with no cross for follow me
+(2026-12-13, at PSS Lambda). The location row names it (`Current player
+location : AsteroidClusterBase Nyx Social Keeger 004`), but it starts left of
+the capture region (near 62% of the screen width, the capture at 69%), so it
+is never read; reading it for the system was tried and removed. The local zone row
+names Nyx too, inside the capture: `Zone: Hangar_XLTop_Rest_Nyx_900261019051`.
+With no body fix the system now comes from the zone rows (`zone_system`: a
+whole word that is a known system, so "Pyrotechnic" is not Pyro). The
+system map always fits your cross as well: at Lambda you are six times farther
+out than nyx1, the only Nyx body with waypoints.
+
 So **the body-to-system table is primary and the zone row is the fallback**,
 for bodies added in later patches rather than for the ones already listed.
 Every body in `BODY_RADII` has an entry, which a test enforces. Waypoints saved
@@ -528,8 +540,12 @@ Collapsed it is just a status pin:
 | amber | fix going stale |
 | red | capture error |
 
-- **Left-click the pin saves.** It is the one thing worth doing without opening
-  anything, and it keeps working mid-flight.
+- **Left-click the pin saves.** It keeps working mid-flight. Since 2026-12-13
+  it takes the place at the click and opens the New waypoint window (the Edit
+  window's fields), written only on SAVE: before, every detail meant
+  right-click, find the waypoint, Edit. No field has focus when it opens, as
+  F is held to click and would be typed into the name. The panel's SAVE and
+  the hotkey still save at once, auto-named.
 - **Right-click opens the panel**, for naming, retargeting, renaming and
   deleting. Right-click again, or CLOSE, collapses it.
 - Collapsed there is no room for a readout, so the result of a save appears

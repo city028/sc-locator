@@ -20,7 +20,8 @@ Usage:
 No arguments: the installed .exe has no console, so there is no command line.
 Finding the HUD text on screen and the diagnostic log are in Settings > Other.
 
-Left-click the pin to save, right-click it to open the panel; drag the readout
+Left-click the pin to save (in the New waypoint window), right-click it to
+open the panel; drag the readout
 with the left mouse button to move it.
 """
 import ctypes
@@ -800,6 +801,21 @@ def parse_system(text):
             name = canon(m.group(1))
             if name in SYSTEM_BODIES or len(name) >= 4:
                 return name
+    return None
+
+
+def zone_system(text):
+    """A known system named as a word of a Zone row's name, or None. Away
+    from a body this is what names Nyx: "Zone: Hangar_XLTop_Rest_Nyx_9002..."
+    at PSS Lambda, while the location row starts left of the capture
+    (2026-12-13). Whole words only, so "Pyrotechnic" is not Pyro."""
+    for line in text.splitlines():
+        m = _ZONE_ROW_RE.search(line)
+        if not m:
+            continue
+        for word in re.split(r"[\s_]+", m.group(1)):
+            if canon(word) in SYSTEM_BODIES:
+                return canon(word)
     return None
 
 
@@ -2283,6 +2299,12 @@ class State:
                      f"{now - self.sys_log_time:.1f}s{fix}")
         self.sys_log_pos, self.sys_log_time = self.sys_pos, now
 
+    def _set_system(self, name):
+        """Set the system, logging a change. Call with the lock held."""
+        if name != self.system:
+            self.log(f"system now {name}")
+            self.system = name
+
     def _settle_planet(self, planet):
         """The body to believe this frame. Call with the lock held.
 
@@ -2398,6 +2420,10 @@ class State:
                 self.misses += 1
                 self.elev = self.agl = None
                 self.heights_conflict = False
+                # Between bodies the zone rows are the only thing that names
+                # the system (zone_system): without them the star map stayed
+                # on Stanton in Nyx.
+                self._set_system(system or self.system)
                 return
             self.location = self._settle_location(location)
             planet, radius, pos, radius_known = res
@@ -2407,7 +2433,7 @@ class State:
             # settled, whereas the HUD's own copy of the system name is only
             # there for some bodies. The reading is the fallback for a body
             # added after this table was written.
-            self.system = BODY_SYSTEM.get(planet) or system or self.system
+            self._set_system(BODY_SYSTEM.get(planet) or system or self.system)
             r = math.sqrt(sum(c * c for c in pos))
             # The Radius row OCRs badly (a 0 read as 6 turns 1,000,000 into
             # 1,600,000) and a wrong radius both throws away good positions and
@@ -4274,61 +4300,94 @@ def import_report(bodies, key, rec, replace=None):
 
 
 def save_waypoint(state, name=None):
+    """Save a waypoint where you are, now: the panel's SAVE and the hotkey."""
     with state.lock:
-        if state.pos is None:
-            return _save_in_system_frame(state, name)
-        age = time.time() - state.fix_time
-        if age > state.cfg["stale_after"]:
-            state.flash(f"fix is {age:.0f}s old - not saved")
-            state.log(f"save refused: fix {age:.1f}s old")
-            return
-        # Above the far line the planet frame is not a place. It rotates with
-        # its body -- 0.021 deg/s on Crusader -- so only something turning
-        # with the body holds still in it. The ground does, and a synchronous
-        # station does, which is why everything at or below 373 km measured
-        # here is stored that way and stays correct. A jump point does not: at
-        # 54.47 Gm the same spin sweeps it 18,583 km/s, and the waypoint saved
-        # there was wrong seconds after it was written.
-        #
-        # The system frame is static -- measured parked at a jump point, nine
-        # readings over 52 s, 0.000 m -- and planets do not orbit, so a point
-        # out there keeps its coordinates indefinitely. Checked after the
-        # staleness gate so a fresh fix decides this, and before the height
-        # check because the heights gate what a planet-frame save stores and
-        # have no bearing on a system-frame one.
-        r = math.sqrt(sum(c * c for c in state.pos))
-        if far_from_body(r, state.radius, state.cfg):
-            state.log(f"{fmt_dist(r - state.radius)} over {state.planet} - "
-                      f"saving in the system frame")
-            return _save_in_system_frame(state, name)
-        # |CamPos| - radius == ElevationUnderCam + Altitude holds exactly in
-        # game, so a frame where it fails has mangled digits on one side or the
-        # other, and nothing says which. Dropping only the heights kept the
-        # position, which is the half a waypoint is made of: Everus Harbor
-        # saved 117 km from where it stands that way, and the record looked no
-        # different from a good one. A refused save costs a second.
-        if state.heights_conflict:
-            state.flash("HUD heights disagree with the position - not saved")
-            elev, alt, h, radius = state.heights_seen
-            state.log(f"save refused: heights contradict pos={state.pos}: "
-                      f"elev {elev:,.1f} + alt {alt:,.1f} != {h:,.1f} "
-                      f"(radius {radius:,.0f})")
-            return
-        try:
-            name = add_waypoint(state.waypoints, state.planet, state.pos,
-                                state.radius, name, state.elev, state.agl,
-                                state.system)
-        except ValueError as exc:
-            state.flash(str(exc))
-            state.log(f"save refused: {exc}")
-            return
-        save_json(WAYPOINT_FILE, state.waypoints)
+        spot = waypoint_here(state)
+        if spot is not None:
+            add_saved_waypoint(state, spot, name)
+
+
+def waypoint_here(state):
+    """Where a waypoint saved now would go, as add_waypoint's arguments, or
+    None if it cannot be saved (flashed and logged). Call with the lock held.
+
+    Split from the adding so the HUD pin can take the place at the click and
+    add it only once the New waypoint window is saved."""
+    if state.pos is None:
+        return _system_spot(state)
+    age = time.time() - state.fix_time
+    if age > state.cfg["stale_after"]:
+        state.flash(f"fix is {age:.0f}s old - not saved")
+        state.log(f"save refused: fix {age:.1f}s old")
+        return
+    # Above the far line the planet frame is not a place. It rotates with
+    # its body -- 0.021 deg/s on Crusader -- so only something turning
+    # with the body holds still in it. The ground does, and a synchronous
+    # station does, which is why everything at or below 373 km measured
+    # here is stored that way and stays correct. A jump point does not: at
+    # 54.47 Gm the same spin sweeps it 18,583 km/s, and the waypoint saved
+    # there was wrong seconds after it was written.
+    #
+    # The system frame is static -- measured parked at a jump point, nine
+    # readings over 52 s, 0.000 m -- and planets do not orbit, so a point
+    # out there keeps its coordinates indefinitely. Checked after the
+    # staleness gate so a fresh fix decides this, and before the height
+    # check because the heights gate what a planet-frame save stores and
+    # have no bearing on a system-frame one.
+    r = math.sqrt(sum(c * c for c in state.pos))
+    if far_from_body(r, state.radius, state.cfg):
+        state.log(f"{fmt_dist(r - state.radius)} over {state.planet} - "
+                  f"saving in the system frame")
+        return _system_spot(state)
+    # |CamPos| - radius == ElevationUnderCam + Altitude holds exactly in
+    # game, so a frame where it fails has mangled digits on one side or the
+    # other, and nothing says which. Dropping only the heights kept the
+    # position, which is the half a waypoint is made of: Everus Harbor
+    # saved 117 km from where it stands that way, and the record looked no
+    # different from a good one. A refused save costs a second.
+    if state.heights_conflict:
+        state.flash("HUD heights disagree with the position - not saved")
+        elev, alt, h, radius = state.heights_seen
+        state.log(f"save refused: heights contradict pos={state.pos}: "
+                  f"elev {elev:,.1f} + alt {alt:,.1f} != {h:,.1f} "
+                  f"(radius {radius:,.0f})")
+        return
+    return {"planet": state.planet, "pos": tuple(state.pos),
+            "radius": state.radius, "elev": state.elev, "agl": state.agl,
+            "system": state.system, "frame": "planet"}
+
+
+def add_saved_waypoint(state, spot, name=None, **fields):
+    """Add the waypoint at `spot` (waypoint_here) and write the file. `fields`
+    are the New waypoint window's, as update_waypoint takes them less the
+    name; all checked before the waypoint is kept. Call with the lock held.
+    Returns its name, or None if refused (flashed and logged)."""
+    try:
+        name = add_waypoint(state.waypoints, name=name, **spot)
+        if fields:
+            try:
+                update_waypoint(state.waypoints, state.waypoints[-1]["id"],
+                                name, **fields)
+            except ValueError:
+                state.waypoints.pop()
+                raise
+    except ValueError as exc:
+        state.flash(str(exc))
+        state.log(f"save refused: {exc}")
+        return None
+    save_json(WAYPOINT_FILE, state.waypoints)
+    if spot["frame"] == "system":
+        state.flash(f"saved {name} in deep space")
+        state.log(f"saved {name} at system {spot['pos']}")
+    else:
         state.flash(f"saved {name}")
-        state.log(f"saved {name} at {state.pos} on {state.planet}")
+        state.log(f"saved {name} at {spot['pos']} on {spot['planet']}")
+    return name
 
 
-def _save_in_system_frame(state, name):
-    """Mark a point in the static system frame. Call with the lock held.
+def _system_spot(state):
+    """A point in the static system frame, as waypoint_here returns it. Call
+    with the lock held.
 
     Two callers. A ship parked between bodies has no planet-local position at
     all, so without this it cannot be marked. And anything above the far line
@@ -4338,7 +4397,7 @@ def _save_in_system_frame(state, name):
     The position has to have settled first. A misread digit moves it by
     600,000 km, and unlike a planet fix there is no radius or terrain height
     to contradict one -- the only thing that can is the position holding still
-    across frames, so that is what is required before anything is written.
+    across frames, so that is what is required before anything is saved.
     """
     if state.sys_pos is None:
         state.flash("no fix yet - not saved")
@@ -4350,17 +4409,8 @@ def _save_in_system_frame(state, name):
         state.flash("position still settling - not saved")
         state.log("save refused: system position has not settled")
         return
-    try:
-        name = add_waypoint(state.waypoints, DEEP_SPACE, state.sys_pos, None,
-                            name, system=state.system or "unknown",
-                            frame="system")
-    except ValueError as exc:
-        state.flash(str(exc))
-        state.log(f"save refused: {exc}")
-        return
-    save_json(WAYPOINT_FILE, state.waypoints)
-    state.flash(f"saved {name} in deep space")
-    state.log(f"saved {name} at system {state.sys_pos}")
+    return {"planet": DEEP_SPACE, "pos": tuple(state.sys_pos), "radius": None,
+            "system": state.system or "unknown", "frame": "system"}
 
 
 # ----------------------------------------------------------------------------
@@ -5652,7 +5702,7 @@ def ocr_worker(state, cfg, stop):
                     state.log(line)
                 state.update(res,
                              parse_heights(text) if res else None,
-                             parse_system(text) if res else None,
+                             parse_system(text) if res else zone_system(text),
                              parse_location(text),
                              sys_pos)
             except Exception as exc:
@@ -5910,6 +5960,8 @@ def keep_on_top(root):
     menu = u.FindWindowW("#32768", None)        # the popup-menu window class
     if menu and u.IsWindowVisible(menu):
         return
+    if tk_list_open():
+        return
     hwnd = u.GetAncestor(root.winfo_id(), 2)    # GA_ROOT: Tk's outer window
     if u.IsIconic(hwnd) or not u.IsWindowVisible(hwnd):
         # Restoring from minimized activates the window even with
@@ -5920,6 +5972,28 @@ def keep_on_top(root):
         give_focus_to(had_focus)
     # HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
     u.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0013)
+
+
+def tk_list_open():
+    """Whether one of this program's drop-down lists (a ttk Combobox's
+    window, titled "popdown") is showing. keep_on_top raised the overlay,
+    and with it the New waypoint window it owns, over its SUB list four
+    times a second (2026-12-13)."""
+    u = ctypes.windll.user32
+    found = []
+
+    def look(h, _):
+        title = ctypes.create_unicode_buffer(16)
+        u.GetWindowTextW(h, title, 16)
+        if title.value == "popdown" and u.IsWindowVisible(h):
+            found.append(h)
+            return False
+        return True
+
+    proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    u.EnumThreadWindows(ctypes.windll.kernel32.GetCurrentThreadId(),
+                        proc(look), None)
+    return bool(found)
 
 
 def foreground_handle():
@@ -6369,6 +6443,31 @@ def run_overlay(state, cfg):
         save_waypoint(st)
         refresh_list()
 
+    def do_save_ask(st, at):
+        """The pin's left-click: the place is taken now, then named and set in
+        the New waypoint window by the click `at`, and saved only from there
+        (main_window.ask_new_waypoint). Refused here, no window opens."""
+        with st.lock:
+            spot = waypoint_here(st)
+        if spot is None:
+            return
+        import main_window      # loaded by now: open_main runs at start
+        # The keyboard is taken here, in the click: the one moment this
+        # program had the last input, which Windows requires. Asked for once
+        # the window was built, F's repeats had given it back to the game
+        # and it was refused (2026-12-13). In front, the program can then
+        # pass it on to the window.
+        set_no_activate(root, False)
+        game, how = main_window.take_foreground(root)
+        st.log(f"pin click: keyboard {how}")
+        try:
+            main_window.ask_new_waypoint(root, st, sys.modules[__name__],
+                                         spot, at)
+        finally:
+            set_no_activate(root, True)
+            main_window.give_foreground(game)
+        refresh_list()
+
     editing = {"old": None}     # the id of the waypoint the field is editing
 
     def end_rename():
@@ -6613,7 +6712,8 @@ def run_overlay(state, cfg):
         reposition()
         state.log("panel closed")
 
-    pin.bind("<ButtonPress-1>", lambda e: fire("save", do_save_quick)())
+    pin.bind("<ButtonPress-1>", lambda e: fire(
+        "save", lambda st: do_save_ask(st, (e.x_root, e.y_root)))())
     pin.bind("<ButtonPress-3>", lambda e: expand())
     panel.bind("<ButtonPress-3>", lambda e: collapse())
     fix_lbl.bind("<ButtonPress-3>", lambda e: collapse())

@@ -412,6 +412,28 @@ def tone_down(img):
     return Image.fromarray(a)
 
 
+# What Wallpaper.click_through presses: anything with a press of its own.
+PRESSABLE = (ttk.Button, ttk.Checkbutton, ttk.Radiobutton, tk.Button,
+             tk.Checkbutton, tk.Radiobutton)
+
+
+def widget_at(top, x, y):
+    """The innermost shown widget of window `top` at screen point (x, y),
+    from the widgets' own boxes. Not winfo_containing: Windows reports the
+    see-through spot as the window behind."""
+    w = top
+    while True:
+        for c in reversed(w.winfo_children()):       # the last drawn on top
+            if isinstance(c, tk.Toplevel) or not c.winfo_ismapped():
+                continue
+            cx, cy = c.winfo_rootx(), c.winfo_rooty()
+            if cx <= x < cx + c.winfo_width() and cy <= y < cy + c.winfo_height():
+                w = c
+                break
+        else:
+            return w
+
+
 class Wallpaper:
     """The picture behind the whole main window.
 
@@ -433,9 +455,9 @@ class Wallpaper:
         self.pic.overrideredirect(True)
         self.label = tk.Label(self.pic, bd=0, bg=BG)
         self.label.pack(fill="both", expand=True)
-        # A click on a see-through spot lands here: the window comes back.
-        self.label.bind("<Button-1>", lambda e: (
-            win.lift(), win.focus_force(), self.stack()))
+        # A click on a see-through spot lands here: the window comes back,
+        # and a button or switch under the spot is pressed (click_through).
+        self.label.bind("<Button-1>", self.click_through)
         win.bind("<Configure>", lambda e: e.widget is win and self.place(),
                  add="+")
         win.bind("<FocusIn>", lambda e: self.stack(), add="+")
@@ -521,6 +543,20 @@ class Wallpaper:
             u.SetWindowLongW(hwnd, -16, s)
             # NOSIZE NOMOVE NOZORDER NOACTIVATE FRAMECHANGED
             u.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
+
+    def click_through(self, e):
+        """A click that fell through a see-through spot of the window. The
+        window comes back, and a button or switch under the spot is
+        pressed: the gaps in a switch's label are BG, so see-through, and
+        most clicks on one landed here and did nothing (2026-12-13)."""
+        win = self.win
+        win.lift()
+        win.focus_force()
+        self.stack()
+        under = widget_at(win, e.x_root, e.y_root)
+        if isinstance(under, PRESSABLE):
+            under.focus_set()
+            under.invoke()
 
     def stack(self):
         """The picture straight behind the window, neither moved nor
@@ -1431,6 +1467,28 @@ def place_near(win, at=None):
               - title - side)
     win.geometry(f"+{max(top.winfo_rootx(), min(at[0] + 12, right))}"
                  f"+{max(top.winfo_rooty(), min(at[1] + 12, bottom))}")
+
+
+def place_on_screen(win, at=None):
+    """As place_near, but kept inside the work area of the screen `at` is
+    on rather than the main window: for a pop-up from the HUD, which sits
+    over the game, often on another screen from the main window."""
+    win.update_idletasks()
+    if at is None:
+        at = win.winfo_pointerxy()
+    box = (0, 0, win.winfo_screenwidth(), win.winfo_screenheight())
+    if os.name == "nt":
+        u = ctypes.windll.user32
+        u.MonitorFromPoint.restype = ctypes.c_void_p
+        info = MonitorInfo()
+        info.cbSize = ctypes.sizeof(MonitorInfo)
+        if u.GetMonitorInfoW(ctypes.c_void_p(u.MonitorFromPoint(
+                ctypes.wintypes.POINT(*at), 2)), ctypes.byref(info)):
+            r = info.rcWork                    # MONITOR_DEFAULTTONEAREST
+            box = (r.left, r.top, r.right, r.bottom)
+    x = max(box[0], min(at[0] + 12, box[2] - win.winfo_reqwidth()))
+    y = max(box[1], min(at[1] + 12, box[3] - win.winfo_reqheight()))
+    win.geometry(f"+{x}+{y}")
 
 
 # The see-through colour of a pop-up's corners: used nowhere else.
@@ -3173,8 +3231,8 @@ class StarMap:
 
     def system_fit(self, objs, wps, w, h):
         """Zoom 1 of the system map: as close as the default view can get
-        with every waypoint in it, and every body that has some, names and
-        all. Worked out for the default view however it is turned now, so
+        with every waypoint in it, every body that has some, and you, names
+        and all. Worked out for the default view however it is turned now, so
         turning it does not change the scale."""
         name_h, pad = mono(9).metrics("linespace"), px(6)
         # How far each drawing reaches past its spot: see pin and sphere.
@@ -3192,6 +3250,13 @@ class StarMap:
                 spots.append((b["centre"], (half + pad, half + pad,
                                             (named if moon else r) + pad,
                                             (r if moon else named) + pad)))
+        # You too, cross and name (see you): at PSS Lambda you are six
+        # times farther out than nyx1, the only Nyx body with waypoints, and
+        # the cross was drawn off the screen (2026-12-13).
+        system, _, _, you = self.me
+        if system == self.system and you is not None:
+            spots.append((you, (8 + pad, 11 + mono(9, True).measure("YOU")
+                                + pad, 8 + pad, 8 + pad)))
         top = 10 + px(26) + name_h + pad    # clear of the header
         return (starmap.fit_view(spots, 0.0, SYSTEM_PITCH, w, h, top)
                 or starmap.fit_scale([b["centre"] for b in objs["bodies"]]
@@ -7637,16 +7702,24 @@ def flash_flagged(state, found, skipped, flag, on):
                        if skipped else ""))
 
 
-def ask_waypoint(parent, w, names, around, no_sub, at=None):
+def ask_waypoint(parent, w, names, around, no_sub, at=None, heading=None):
     """Edit... for waypoint `w`: its name (typed, or one in `names`), SUB,
     QT, private, share to Discord, note and, if `around` is a list (deep space only), the body
     it is shown around, in a window by the screen point `at`. `no_sub` is the
     SUB list's "not said" (scl.NO_SUB). Returns the fields
     as scl.update_waypoint takes them, or None if cancelled (its x, CANCEL
-    or Escape)."""
-    win, pane = popup(parent, "Edit waypoint")
+    or Escape).
+
+    With a `heading` it is the HUD pin's New waypoint window instead (see
+    ask_new_waypoint): SAVE for OK, on top of the game, placed on the screen
+    rather than in the main window, given the keyboard (the pin's click took
+    it from the game: do_save_ask), and no field holding the keyboard -- the pin is clicked with F held, and a name field
+    given focus filled with "fffff"."""
+    new = heading is not None
+    win, pane = popup(parent, "New waypoint" if new else "Edit waypoint")
     answer = {}
-    tk.Label(pane, text=f"{w['name']} ({w['planet']})", font=mono(), fg=DIM,
+    tk.Label(pane, text=heading if new else f"{w['name']} ({w['planet']})",
+             font=mono(), fg=DIM,
              bg=BG).grid(row=0, column=0, columnspan=2, sticky="w",
                          padx=10, pady=(10, 6))
     style = ttk.Style(pane)
@@ -7662,7 +7735,7 @@ def ask_waypoint(parent, w, names, around, no_sub, at=None):
     box = ttk.Combobox(pane, textvariable=name, values=names, width=32,
                        style="Name.TCombobox")
     box.grid(row=1, column=1, sticky="we", padx=(0, 10), pady=3)
-    label(2, "SUB")
+    label(2, "Type")
     sub = tk.StringVar(value=w.get("sub") or no_sub)
     ttk.Combobox(pane, textvariable=sub, state="readonly", width=32,
                  values=[no_sub] + subtypes.names()).grid(
@@ -7706,6 +7779,9 @@ def ask_waypoint(parent, w, names, around, no_sub, at=None):
                  pady=10)
 
     def ok(_e=None):
+        if new and not name.get().strip():    # kept open: the place is not lost
+            box.focus_set()
+            return
         pick = parent_var.get() if parent_var is not None else AROUND_AUTO
         answer.update(name=name.get(),
                       sub="" if sub.get() == no_sub else sub.get(),
@@ -7714,18 +7790,150 @@ def ask_waypoint(parent, w, names, around, no_sub, at=None):
                       private=private.get(), share=share.get())
         win.destroy()
 
-    ttk.Button(buttons, text="OK", command=ok).pack(side="left")
+    ttk.Button(buttons, text="SAVE" if new else "OK", command=ok).pack(
+        side="left")
     ttk.Button(buttons, text="CANCEL", command=win.destroy).pack(
         side="left", padx=(6, 0))
     box.bind("<Return>", ok)
     win.bind("<Escape>", lambda e: win.destroy())
-    place_near(win, at)
-    win.deiconify()
-    box.focus_set()
-    box.select_range(0, "end")
+    if new:
+        over_the_game(win)
+        place_on_screen(win, at)
+        win.deiconify()
+        win.focus_force()
+        ignore_held_key(win, (box, note), 0x46)          # F
+    else:
+        place_near(win, at)
+        win.deiconify()
+        box.focus_set()
+        box.select_range(0, "end")
     win.grab_set()
     win.wait_window()
     return answer or None
+
+
+def over_the_game(win):
+    """Make a pop-up from the HUD usable over the game: on top, and given
+    the keyboard (take_foreground) when it is clicked without it -- before a
+    drop-down list opens, as taking it after brought the window up over its
+    own list (2026-12-13). Tk puts the lists on top by itself."""
+    win.attributes("-topmost", True)
+
+    def keys(w):
+        if win.winfo_exists() and win.focus_get() is None:
+            take_foreground(win)
+            w.focus_set()
+
+    def lists(w):
+        for c in w.winfo_children():
+            if c.winfo_class() == "TCombobox":
+                c.configure(postcommand=lambda c=c: keys(c))
+            lists(c)
+
+    lists(win)
+    win.bind("<ButtonPress-1>", lambda e: keys(e.widget), add="+")
+
+
+def ignore_held_key(win, widgets, vk):
+    """Typing into `widgets` drops the key `vk` while it stays held from
+    before: F is held to click the pin, and its repeats filled the name with
+    "fffff" (2026-12-13). Typed again once let go, it is let through."""
+    if os.name != "nt":
+        return
+    down = ctypes.windll.user32.GetAsyncKeyState
+    held = {"on": bool(down(vk) & 0x8000)}
+    char = chr(vk).lower()
+
+    def watch():
+        if not win.winfo_exists():
+            return
+        if down(vk) & 0x8000:
+            win.after(50, watch)
+        else:
+            held["on"] = False
+
+    def drop(e):
+        if held["on"] and e.keysym.lower() == char:
+            return "break"
+
+    for w in widgets:
+        w.bind("<KeyPress>", drop, add="+")
+    if held["on"]:
+        watch()
+
+
+def take_foreground(win):
+    """Give `win` the keyboard from whichever window has it (the game).
+    Returns (that window's handle for give_foreground, or None if it was
+    one of ours; how it went, for the log).
+
+    Windows lets only the program that had the last input take the front,
+    and over the game that is the game: F is held to click, its repeats go
+    there, and a plain SetForegroundWindow was refused, leaving the New
+    waypoint window without the keys (2026-12-13). A press of Alt lets the
+    next one through (SetForegroundWindow's documentation); its release
+    lands here, not in the game."""
+    if os.name != "nt":
+        win.focus_force()
+        return None, "taken"
+    u = ctypes.windll.user32
+    u.GetForegroundWindow.restype = ctypes.c_void_p
+    u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    win.update_idletasks()
+    hwnd = int(win.wm_frame(), 16)
+    front = u.GetForegroundWindow()
+    pid = ctypes.c_ulong()
+    if front:
+        u.GetWindowThreadProcessId(front, ctypes.byref(pid))
+    how = "taken"
+    if front != hwnd and not u.SetForegroundWindow(hwnd):
+        u.keybd_event(0x12, 0, 0, 0)            # VK_MENU down
+        u.SetForegroundWindow(hwnd)
+        u.keybd_event(0x12, 0, 2, 0)            # and up: KEYEVENTF_KEYUP
+        how = "taken with Alt"
+    if u.GetForegroundWindow() != hwnd:
+        how = "refused"
+    win.focus_force()
+    return (front if front and pid.value != os.getpid() else None), how
+
+
+def give_foreground(hwnd):
+    """Hand the keyboard back to `hwnd` (take_foreground's), if it is
+    still there."""
+    if os.name != "nt" or not hwnd:
+        return
+    u = ctypes.windll.user32
+    u.IsWindow.argtypes = u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    if u.IsWindow(hwnd):
+        u.SetForegroundWindow(hwnd)
+
+
+def ask_new_waypoint(parent, state, scl, spot, at=None):
+    """The HUD pin's save: the waypoint at `spot` (scl.waypoint_here, taken
+    at the click) in the New waypoint window, by the screen point `at`.
+    Added and written only on SAVE; CANCEL, its x or Escape drop it.
+    Returns its name, or None."""
+    wps, bodies = snapshot(state)
+    planet, frame = spot["planet"], spot["frame"]
+    w = {"name": scl.auto_name(wps, planet), "planet": planet,
+         "frame": frame, "qt": scl.default_qt(frame)}
+    names = sorted({q["name"] for q in wps}, key=str.lower)
+    around = None
+    if frame == "system":
+        system = spot["system"]
+        heading = f"deep space, {system}"
+        around = (sorted(starmap.placed_bodies(bodies, system))
+                  if system in starmap.SYSTEMS else [])
+    else:
+        lat, lon, _ = scl.to_latlon(*spot["pos"])
+        heading = f"{planet}  lat {lat:+.3f}  lon {lon:+.3f}"
+    got = ask_waypoint(parent, w, names, around, scl.NO_SUB, at, heading)
+    if got is None:
+        state.log("new waypoint cancelled - not saved")
+        return None
+    with state.lock:
+        return scl.add_saved_waypoint(state, spot, **got)
 
 
 def ask_name(parent, title, heading, current, given, at=None,

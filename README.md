@@ -193,8 +193,14 @@ When the panel is closed, only the pin is shown. Its colour tells you the state:
 | red | screen reader stuck (one step of reading a frame took 15 s or more) | check the diagnostic log |
 
 - **Left-click the pin** to save a waypoint where you are. It works in flight.
-  The result ("saved hurston-004" or the reason it refused) shows beside the
-  pin for a few seconds.
+  The place is taken at the click and the New waypoint window opens beside the
+  pin: name, Type, QT, private, share, note and, in deep space, the body it
+  is shown around. SAVE (or Enter in the name) writes it; CANCEL, its x or
+  Escape drop it. The window takes the keyboard from the game and hands it
+  back when it closes. It starts with no field active, and the F you hold for
+  the mouse cursor is not typed until you let go of it: click a field to type
+  in it. The result ("saved hurston-004" or the reason it refused) shows
+  beside the pin for a few seconds.
 - **Right-click the pin** to open the panel. Right-click again to close it.
 
 ### Waypoints
