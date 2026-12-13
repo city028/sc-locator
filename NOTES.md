@@ -2818,6 +2818,39 @@ requests.
 - Left as they were: the drop-down boxes' lists (Tk's own, recoloured), and
   ticks still pass clicks between letters (their label background is BG).
 
+## The New waypoint window over the game (2026-12-13, v1.7.0)
+
+The pin's left-click opens a window to name and set the waypoint before it
+is stored. Getting it usable over the game took several rounds; what held:
+
+- **Windows gives the keyboard only to the program that had the last input.**
+  Over the game that is the game: F is held for the cursor, and its repeats
+  keep going there. Asked for once the window was built, the keyboard was
+  refused, and an Alt key press (documented to unlock it) did not help
+  either. Taken *in the pin's click* (`do_save_ask`: `set_no_activate(root,
+  False)`, then `take_foreground(root)`), when this program had the last
+  input, it works; the window then takes it from its own program with
+  `focus_force`. Handed back to the game in a `finally`.
+- **F still held is not typed** (`ignore_held_key`): F presses into the name
+  and note are dropped until F is let go.
+- **Tk's drop-down lists went behind the window** because `keep_on_top`
+  raises the overlay four times a second and the window is owned by it, so
+  it came up too, over its own list. `keep_on_top` now skips while a list is
+  open (`tk_list_open`: a visible window of this thread titled "popdown"),
+  as it already did for Windows menus. Tk sets the list topmost itself.
+- **Settings switches did not respond**: clicks on the main window's
+  see-through background fell through to the picture window behind it
+  (`Wallpaper`). It now passes a click on to the button or switch under it
+  (`click_through`, `widget_at`).
+- **The game drops simulated input from every program** (mouse and keys sent
+  with `SendInput`), so none of this can be tested by script while it runs:
+  test with Notepad standing in for the game, and in game by hand.
+- The first position in deep space takes about 10 s after the readout
+  appears (3 matching readings, each trying every contrast cut); a pin
+  click before that says "no fix". Left as it is (user, 2026-12-13).
+- In the window, SUB is labelled Type; Settings and messages keep SUB (the
+  Waypoints list already has a Type filter, POI/Survey).
+
 ## Still open
 
 - Two errors from the screen reader's side, each costing one frame:
